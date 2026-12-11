@@ -155,13 +155,19 @@ public class ServerMonitor implements AutoCloseable {
     }
 
     private void findTomcat() {
-        if (server.pid <= 0) {
-            return;
+        if (server.pid > 0) {
+            ProcessHandle.of(server.pid).ifPresent(sdk -> sdk.descendants()
+                    .filter(p -> p.info().commandLine().map(c -> c.contains("org.apache.catalina.startup.Bootstrap")).orElse(false))
+                    .findFirst()
+                    .ifPresent(p -> tomcatPid = p.pid()));
         }
-        ProcessHandle.of(server.pid).ifPresent(sdk -> sdk.descendants()
-                .filter(p -> p.info().commandLine().map(c -> c.contains("org.apache.catalina.startup.Bootstrap")).orElse(false))
-                .findFirst()
-                .ifPresent(p -> tomcatPid = p.pid()));
+        if (tomcatPid <= 0) {
+            String marker = workdir.sdkState().toAbsolutePath().toString();
+            ProcessHandle.allProcesses()
+                    .filter(p -> p.info().commandLine().map(c -> c.contains("org.apache.catalina.startup.Bootstrap") && c.contains(marker)).orElse(false))
+                    .findFirst()
+                    .ifPresent(p -> tomcatPid = p.pid());
+        }
     }
 
     private void startDockerStats() {

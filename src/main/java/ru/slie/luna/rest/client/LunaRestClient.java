@@ -57,6 +57,48 @@ public class LunaRestClient {
         this.restClient = RestClient.builder().requestFactory(requestFactory).baseUrl(baseUrl).defaultHeader("Authorization", basicAuthHeader).build();
     }
 
+    private LunaRestClient(RestClient restClient) {
+        this.restClient = restClient;
+    }
+
+    /**
+     * Creates a shared HTTP connection pool suitable for hundreds of concurrent virtual users.
+     */
+    public static PoolingHttpClientConnectionManager createSharedPool(int maxConnections) {
+        return PoolingHttpClientConnectionManagerBuilder.create()
+                .setMaxConnTotal(maxConnections)
+                .setMaxConnPerRoute(maxConnections)
+                .setDefaultConnectionConfig(ConnectionConfig.custom().setConnectTimeout(Timeout.ofSeconds(10)).build())
+                .build();
+    }
+
+    /**
+     * Creates a user client sharing {@code sharedPool} with an isolated {@link BasicCookieStore}.
+     * Logs in once using Basic Auth to establish a server session cookie, then omits Authorization header
+     * on subsequent calls so requests behave like a real browser session without repeated password hashing.
+     */
+    public static LunaRestClient forSessionUser(String baseUrl, String username, String password,
+                                                PoolingHttpClientConnectionManager sharedPool) {
+        BasicCookieStore cookieStore = new BasicCookieStore();
+        RequestConfig requestConfig = RequestConfig.custom()
+                .setConnectionRequestTimeout(Timeout.ofSeconds(30))
+                .setResponseTimeout(Timeout.ofSeconds(120))
+                .build();
+        CloseableHttpClient httpClient = HttpClients.custom()
+                .setConnectionManager(sharedPool)
+                .setConnectionManagerShared(true)
+                .setDefaultCookieStore(cookieStore)
+                .setDefaultRequestConfig(requestConfig)
+                .build();
+        HttpComponentsClientHttpRequestFactory factory = new HttpComponentsClientHttpRequestFactory(httpClient);
+        String basicAuth = "Basic " + Base64.getEncoder().encodeToString((username + ":" + password).getBytes(StandardCharsets.UTF_8));
+        RestClient loginClient = RestClient.builder().requestFactory(factory).baseUrl(baseUrl).build();
+        // Establish session cookie via a lightweight authenticated GET
+        loginClient.get().uri("/rest/users/self").header("Authorization", basicAuth).retrieve().toBodilessEntity();
+        // Subsequent calls rely purely on the session cookie stored in cookieStore
+        return new LunaRestClient(loginClient);
+    }
+
     public RestClient get() {
         return restClient;
     }
@@ -123,5 +165,9 @@ public class LunaRestClient {
 
     public JsonNode patchJson(String uri, Object body, Object... uriVariables) {
         return restClient.patch().uri(uri, uriVariables).body(body).retrieve().body(JsonNode.class);
+    }
+
+    public JsonNode deleteJson(String uri, Object... uriVariables) {
+        return restClient.delete().uri(uri, uriVariables).retrieve().body(JsonNode.class);
     }
 }

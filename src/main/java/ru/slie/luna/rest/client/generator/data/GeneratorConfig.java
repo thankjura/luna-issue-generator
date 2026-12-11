@@ -21,6 +21,7 @@ public class GeneratorConfig {
     public Fields fields = new Fields();
     public Issues issues = new Issues();
     public Controls controls = new Controls();
+    public Activity activity = new Activity();
     public Sdk sdk = new Sdk();
     public Bench bench = new Bench();
 
@@ -76,6 +77,21 @@ public class GeneratorConfig {
         public int issuesPerValue = 5;
     }
 
+    public static class Activity {
+        public boolean enabled = false;
+        public int activeIssues = 3000;
+        public int heavyIssues = 50;
+        public int minComments = 2;
+        public int maxComments = 6;
+        public int heavyComments = 120;
+        public int minWorklogs = 2;
+        public int maxWorklogs = 5;
+        public int heavyWorklogs = 25;
+        public int maxTransitions = 2;
+        public int linksPerActive = 1;
+        public int heavyLinks = 10;
+    }
+
     /** How the up/bench commands start Luna through luna-sdk when server.url does not respond. */
     public static class Sdk {
         /** luna-sdk launcher: a path or a command on PATH. */
@@ -100,6 +116,24 @@ public class GeneratorConfig {
         public int sampleMillis = 1000;
         public Search search = new Search();
         public Reindex reindex = new Reindex();
+        public Workload workload = new Workload();
+    }
+
+    public static class Workload {
+        /** Parallel users for realistic think-time phases. */
+        public List<Integer> concurrency = new ArrayList<>(List.of(50, 100, 200));
+        /** Duration per realistic concurrency level, seconds. */
+        public int durationSeconds = 45;
+        /** Warmup duration before measuring, seconds. */
+        public int warmupSeconds = 10;
+        /** Single-user audit duration (0 think time), seconds. */
+        public int auditSeconds = 15;
+        /** Realistic user think time bounds, milliseconds. */
+        public int minThinkMillis = 500;
+        public int maxThinkMillis = 2000;
+        /** Peak saturation burst with 0 think time (0 disables). */
+        public int saturationConcurrency = 100;
+        public int saturationSeconds = 30;
     }
 
     public static class Search {

@@ -8,6 +8,7 @@ import ru.slie.luna.rest.client.generator.bench.ReindexBench;
 import ru.slie.luna.rest.client.generator.bench.SearchBench;
 import ru.slie.luna.rest.client.generator.bench.ServerMonitor;
 import ru.slie.luna.rest.client.generator.bench.Workdir;
+import ru.slie.luna.rest.client.generator.bench.WorkloadBench;
 import ru.slie.luna.rest.client.generator.data.ConfigLoader;
 import ru.slie.luna.rest.client.generator.data.GeneratorConfig;
 import tools.jackson.databind.JsonNode;
@@ -31,7 +32,7 @@ import java.util.concurrent.Callable;
                 "Прогоны на стенде, подготовленном командой up. Каждый прогон сохраняется в runs/<дата>-<вид>[-метка]:",
                 "report.json, CSV с результатами и samples.csv с нагрузкой на сервер; краткая строка добавляется в runs/index.csv."
         },
-        subcommands = {BenchCommand.Search.class, BenchCommand.Reindex.class})
+        subcommands = {BenchCommand.Search.class, BenchCommand.Reindex.class, BenchCommand.Workload.class})
 public class BenchCommand implements Callable<Integer> {
     @CommandLine.ParentCommand
     MainCommand main;
@@ -198,6 +199,40 @@ public class BenchCommand implements Callable<Integer> {
                 }
                 sb.append(run.get("result")).append(' ').append(run.get("seconds")).append(" s, ")
                   .append(run.get("issuesPerSecond")).append(" issues/s");
+            }
+            return sb.toString();
+        }
+    }
+
+    @CommandLine.Command(name = "workload", mixinStandardHelpOptions = true,
+            description = {"Имитация смешанной работы 1..200 пользователей: просмотр задач, поиск, комментарии, переходы и отчёты (bench.workload)."})
+    static class Workload extends BenchRun {
+        @Override
+        String kind() {
+            return "workload";
+        }
+
+        @Override
+        Map<String, Object> bench(GeneratorConfig cfg, Workdir workdir, Path runDir, ServerMonitor monitor, PrintWriter out) throws IOException {
+            if (!Files.isRegularFile(workdir.summary())) {
+                throw new IllegalStateException("Нет " + workdir.summary() + ": сначала сгенерируйте данные командой up");
+            }
+            return new WorkloadBench(cfg, workdir, runDir, monitor, out).run();
+        }
+
+        @Override
+        String brief(Map<String, Object> report) {
+            List<?> phases = (List<?>) report.get("phases");
+            if (phases == null || phases.isEmpty()) {
+                return "-";
+            }
+            StringBuilder sb = new StringBuilder();
+            for (Object p : phases) {
+                Map<?, ?> pm = (Map<?, ?>) p;
+                if (!sb.isEmpty()) {
+                    sb.append("; ");
+                }
+                sb.append(pm.get("name")).append(" ").append(pm.get("httpRps")).append(" rps err=").append(pm.get("totalErrors"));
             }
             return sb.toString();
         }

@@ -69,6 +69,20 @@ controls:
   valuesPerField: 3
   issuesPerValue: 5
 
+activity:
+  enabled: false
+  activeIssues: 3000
+  heavyIssues: 50
+  minComments: 2
+  maxComments: 6
+  heavyComments: 120
+  minWorklogs: 2
+  maxWorklogs: 5
+  heavyWorklogs: 25
+  maxTransitions: 2
+  linksPerActive: 1
+  heavyLinks: 10
+
 # ---- up / down / bench ----
 
 # Luna started by luna-sdk when server.url does not respond (server.url must then point to localhost)
@@ -103,3 +117,12 @@ bench:
     # Full blocking reindex runs in one bench
     repeat: 1
     pollMillis: 1000
+  workload:
+    concurrency: [50, 100, 200]
+    durationSeconds: 45
+    warmupSeconds: 10
+    auditSeconds: 15
+    minThinkMillis: 500
+    maxThinkMillis: 2000
+    saturationConcurrency: 100
+    saturationSeconds: 30

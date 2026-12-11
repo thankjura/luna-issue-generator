@@ -34,6 +34,19 @@ public class GeneratorState {
     public long issuesCreated;
     public long issuesFailed;
     public double issueSeconds;
+    /** Evenly sampled issue keys (up to ~20k) across all created issues for activity & workload bench. */
+    public List<String> sampleIssueKeys = new ArrayList<>();
+    /** Keys of active issues enriched with comments/transitions/worklogs/links. */
+    public List<String> activeIssueKeys = new ArrayList<>();
+    /** Keys of heavy outlier issues (120+ comments, 25+ worklogs, 10+ links). */
+    public List<String> heavyIssueKeys = new ArrayList<>();
+    public boolean activityDone;
+    public int activityHeavyDone;
+    public int activityActiveDone;
+    public long commentsCreated;
+    public long worklogsCreated;
+    public long transitionsDone;
+    public long linksCreated;
     public StepTimes stepSeconds = new StepTimes();
 
     public static class StepTimes {
@@ -41,6 +54,7 @@ public class GeneratorState {
         public double projects;
         public double fields;
         public double issues;
+        public double activity;
     }
 
     public static class UserRecord {

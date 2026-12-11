@@ -8,6 +8,7 @@ luna-core/src/test/resources/dump
 playground
 .flattened-pom.xml
 config.yaml
+/structure-generator-data/
 
 ### IntelliJ IDEA ###
 .idea

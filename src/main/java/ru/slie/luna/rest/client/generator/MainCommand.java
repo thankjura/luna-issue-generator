@@ -7,6 +7,7 @@ import ru.slie.luna.rest.client.generator.commands.DownCommand;
 import ru.slie.luna.rest.client.generator.commands.GenerateCommand;
 import ru.slie.luna.rest.client.generator.commands.IssueCommand;
 import ru.slie.luna.rest.client.generator.commands.ProjectCommand;
+import ru.slie.luna.rest.client.generator.commands.StructureCommand;
 import ru.slie.luna.rest.client.generator.commands.UpCommand;
 import ru.slie.luna.rest.client.generator.commands.UserCommand;
 
@@ -18,6 +19,7 @@ import java.util.concurrent.Callable;
                 ProjectCommand.class,
                 UserCommand.class,
                 IssueCommand.class,
+                StructureCommand.class,
                 GenerateCommand.class,
                 UpCommand.class,
                 DownCommand.class,

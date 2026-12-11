@@ -32,6 +32,7 @@ import java.time.OffsetDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -81,6 +82,7 @@ public class DataGenerator {
     private final Path controlsLog;
     private final Path errorsLog;
     private final Path summaryPath;
+    private final Path issueKeysPath;
     private final TextPool text;
     private final Faker faker;
     private final SecureRandom secureRandom = new SecureRandom();
@@ -99,6 +101,7 @@ public class DataGenerator {
         this.controlsLog = outDir.resolve("controls.jsonl");
         this.errorsLog = outDir.resolve("errors.log");
         this.summaryPath = outDir.resolve("summary.json");
+        this.issueKeysPath = outDir.resolve("issue-keys.json");
         this.text = new TextPool(config.seed);
         this.faker = new Faker(Locale.of("ru"), new Random(config.seed));
         try {
@@ -132,6 +135,9 @@ public class DataGenerator {
             if (!stopRequested) {
                 timed("issues", this::generateIssues);
             }
+            if (!stopRequested && config.activity.enabled && !state.activityDone) {
+                timed("activity", this::generateActivity);
+            }
         } finally {
             writeSummary();
             finished.countDown();
@@ -154,6 +160,7 @@ public class DataGenerator {
                 case "projects" -> state.stepSeconds.projects += seconds;
                 case "fields" -> state.stepSeconds.fields += seconds;
                 case "issues" -> state.stepSeconds.issues += seconds;
+                case "activity" -> state.stepSeconds.activity += seconds;
                 default -> {}
             }
             saveState();
@@ -543,6 +550,8 @@ public class DataGenerator {
                 AtomicLong created = new AtomicLong();
                 AtomicLong failed = new AtomicLong();
                 Map<String, AtomicLong> filled = new ConcurrentHashMap<>();
+                ConcurrentLinkedQueue<String> sampledKeys = new ConcurrentLinkedQueue<>();
+                long sampleStride = Math.max(1L, count / 20_000L);
                 for (long seq = from; seq < to; seq++) {
                     if (stopRequested || failedThisRun.get() > config.maxErrors) {
                         break;
@@ -559,6 +568,9 @@ public class DataGenerator {
                             Optional<String> key = createIssue(current, refs, users, filled);
                             if (key.isPresent()) {
                                 created.incrementAndGet();
+                                if (current % sampleStride == 0) {
+                                    sampledKeys.add(key.get());
+                                }
                                 if (!refs.isEmpty()) {
                                     logControls(current, key.get(), refs);
                                 }
@@ -580,6 +592,14 @@ public class DataGenerator {
 
                 state.issuesCreated += created.get();
                 state.issuesFailed += failed.get();
+                if (state.sampleIssueKeys.size() < 20_000) {
+                    for (String k : sampledKeys) {
+                        if (state.sampleIssueKeys.size() >= 20_000) {
+                            break;
+                        }
+                        state.sampleIssueKeys.add(k);
+                    }
+                }
                 filled.forEach((fieldId, n) -> state.fieldFilled.merge(fieldId, n.get(), Long::sum));
                 if (completed.size() == to - from) {
                     state.issuesDone = to;
@@ -601,6 +621,294 @@ public class DataGenerator {
         state.issueSeconds += seconds;
         out.printf("%nСоздано задач: %d за %.0f с (%.1f задач/с)%n", state.issuesCreated - createdBefore, seconds,
                    (state.issuesCreated - createdBefore) / Math.max(seconds, 0.001));
+    }
+
+    // ------------------------------------------------------------------ activity
+
+    private void generateActivity() {
+        GeneratorConfig.Activity cfg = config.activity;
+        if (state.sampleIssueKeys.isEmpty()) {
+            backfillSampleIssueKeys();
+        }
+        if (state.sampleIssueKeys.isEmpty()) {
+            out.println("Активность: нет ключей задач для наполнения");
+            return;
+        }
+
+        if (state.heavyIssueKeys.isEmpty() && state.activeIssueKeys.isEmpty()) {
+            List<String> pool = new ArrayList<>(state.sampleIssueKeys);
+            Collections.shuffle(pool, new Random(config.seed ^ 0xA1B2C3D4L));
+            int heavyCount = Math.min(cfg.heavyIssues, pool.size());
+            state.heavyIssueKeys = new ArrayList<>(pool.subList(0, heavyCount));
+            int activeEnd = Math.min(pool.size(), heavyCount + cfg.activeIssues);
+            state.activeIssueKeys = new ArrayList<>(pool.subList(heavyCount, activeEnd));
+            saveState();
+        }
+
+        Long linkTypeId = fetchFirstLinkTypeId();
+        var sharedPool = LunaRestClient.createSharedPool(Math.max(config.threads * 2, 32));
+        List<LunaRestClient> userClients = buildActivityUserClients(sharedPool);
+        if (userClients.isEmpty()) {
+            userClients = List.of(client);
+        }
+
+        final List<LunaRestClient> actors = userClients;
+        final Long finalLinkTypeId = linkTypeId;
+        final List<String> linkTargets = state.sampleIssueKeys;
+        Semaphore permits = new Semaphore(config.threads);
+        AtomicLong commentsAdded = new AtomicLong();
+        AtomicLong worklogsAdded = new AtomicLong();
+        AtomicLong transitionsAdded = new AtomicLong();
+        AtomicLong linksAdded = new AtomicLong();
+
+        try (ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            // 1. Heavy outlier issues
+            if (state.activityHeavyDone < state.heavyIssueKeys.size() && !stopRequested) {
+                out.printf("Активность (тяжёлые задачи): %d шт. (по %d комм., %d ворклогов, %d связей)%n",
+                           state.heavyIssueKeys.size(), cfg.heavyComments, cfg.heavyWorklogs, cfg.heavyLinks);
+                ProgressBar bar = new ProgressBar(out, state.heavyIssueKeys.size());
+                AtomicLong done = new AtomicLong(state.activityHeavyDone);
+                for (int i = state.activityHeavyDone; i < state.heavyIssueKeys.size() && !stopRequested; i++) {
+                    String key = state.heavyIssueKeys.get(i);
+                    permits.acquireUninterruptibly();
+                    executor.submit(() -> {
+                        try {
+                            enrichIssue(key, true, actors, finalLinkTypeId, linkTargets,
+                                        commentsAdded, worklogsAdded, transitionsAdded, linksAdded);
+                            bar.print(done.incrementAndGet(), key);
+                        } finally {
+                            permits.release();
+                        }
+                    });
+                }
+                permits.acquireUninterruptibly(config.threads);
+                permits.release(config.threads);
+                if (!stopRequested) {
+                    state.activityHeavyDone = state.heavyIssueKeys.size();
+                }
+                state.commentsCreated += commentsAdded.getAndSet(0);
+                state.worklogsCreated += worklogsAdded.getAndSet(0);
+                state.transitionsDone += transitionsAdded.getAndSet(0);
+                state.linksCreated += linksAdded.getAndSet(0);
+                saveState();
+                out.println();
+            }
+
+            // 2. Active working-set issues (in batches of 250)
+            if (state.activityActiveDone < state.activeIssueKeys.size() && !stopRequested) {
+                out.printf("Активность (рабочие задачи): %d шт.%n", state.activeIssueKeys.size());
+                ProgressBar bar = new ProgressBar(out, state.activeIssueKeys.size());
+                AtomicLong done = new AtomicLong(state.activityActiveDone);
+                int batchSize = 250;
+                while (state.activityActiveDone < state.activeIssueKeys.size() && !stopRequested) {
+                    int from = state.activityActiveDone;
+                    int to = Math.min(state.activeIssueKeys.size(), from + batchSize);
+                    for (int i = from; i < to && !stopRequested; i++) {
+                        String key = state.activeIssueKeys.get(i);
+                        permits.acquireUninterruptibly();
+                        executor.submit(() -> {
+                            try {
+                                enrichIssue(key, false, actors, finalLinkTypeId, linkTargets,
+                                            commentsAdded, worklogsAdded, transitionsAdded, linksAdded);
+                                bar.print(done.incrementAndGet(), key);
+                            } finally {
+                                permits.release();
+                            }
+                        });
+                    }
+                    permits.acquireUninterruptibly(config.threads);
+                    permits.release(config.threads);
+                    state.commentsCreated += commentsAdded.getAndSet(0);
+                    state.worklogsCreated += worklogsAdded.getAndSet(0);
+                    state.transitionsDone += transitionsAdded.getAndSet(0);
+                    state.linksCreated += linksAdded.getAndSet(0);
+                    if (!stopRequested) {
+                        state.activityActiveDone = to;
+                    }
+                    saveState();
+                }
+                out.println();
+            }
+        } finally {
+            sharedPool.close();
+        }
+
+        if (!stopRequested
+                && state.activityHeavyDone >= state.heavyIssueKeys.size()
+                && state.activityActiveDone >= state.activeIssueKeys.size()) {
+            state.activityDone = true;
+            saveState();
+        }
+        out.printf("Активность завершена: комм.=%d, ворклоги=%d, переходы=%d, связи=%d%n",
+                   state.commentsCreated, state.worklogsCreated, state.transitionsDone, state.linksCreated);
+    }
+
+    private void backfillSampleIssueKeys() {
+        int perProject = Math.max(100, 10_000 / Math.max(1, state.projects.size()));
+        for (ProjectRecord project : state.projects) {
+            int pages = Math.max(1, perProject / 100);
+            for (int page = 1; page <= pages; page++) {
+                try {
+                    Map<String, Object> req = Map.of(
+                            "qs", "project = " + project.key + " order by key asc",
+                            "fields", List.of("summary"),
+                            "limit", 100,
+                            "page", page
+                    );
+                    JsonNode res = client.postJson("/rest/issues/search", req);
+                    JsonNode results = res.path("results");
+                    if (!results.isArray() || results.isEmpty()) {
+                        break;
+                    }
+                    for (JsonNode row : results) {
+                        String key = row.path("key").asString("");
+                        if (!key.isEmpty()) {
+                            state.sampleIssueKeys.add(key);
+                        }
+                    }
+                } catch (Exception e) {
+                    break;
+                }
+            }
+        }
+        saveState();
+    }
+
+    private Long fetchFirstLinkTypeId() {
+        try {
+            JsonNode arr = client.getJson("/rest/issue_link_types");
+            if (arr != null && arr.isArray() && !arr.isEmpty()) {
+                return arr.get(0).path("id").asLong();
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private List<LunaRestClient> buildActivityUserClients(
+            org.apache.hc.client5.http.impl.io.PoolingHttpClientConnectionManager sharedPool) {
+        List<LunaRestClient> result = new ArrayList<>();
+        int maxActors = Math.min(state.users.size(), 60);
+        for (int i = 0; i < maxActors; i++) {
+            UserRecord u = state.users.get(i);
+            if (u.password == null || u.password.isEmpty()) {
+                continue;
+            }
+            try {
+                result.add(LunaRestClient.forSessionUser(config.server.url, u.login, u.password, sharedPool));
+            } catch (Exception ignored) {
+            }
+        }
+        return result;
+    }
+
+    private void enrichIssue(String issueKey, boolean heavy, List<LunaRestClient> actors, Long linkTypeId,
+                             List<String> linkTargets, AtomicLong commentsAdded, AtomicLong worklogsAdded,
+                             AtomicLong transitionsAdded, AtomicLong linksAdded) {
+        ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        GeneratorConfig.Activity cfg = config.activity;
+
+        // 1. Workflow transitions
+        int maxTrans = heavy ? Math.max(2, cfg.maxTransitions) : (rnd.nextInt(100) < 70 ? rnd.nextInt(1, Math.max(2, cfg.maxTransitions + 1)) : 0);
+        for (int t = 0; t < maxTrans; t++) {
+            LunaRestClient actor = actors.get(rnd.nextInt(actors.size()));
+            try {
+                JsonNode actions = actor.getJson("/rest/issue_meta/view/{key}/actions", issueKey);
+                if (actions == null || !actions.isArray() || actions.isEmpty()) {
+                    break;
+                }
+                List<Integer> simpleIds = new ArrayList<>();
+                for (JsonNode a : actions) {
+                    if (a.path("screenId").isNull() || a.path("screenId").asLong(0) == 0) {
+                        simpleIds.add(a.path("actionId").asInt());
+                    }
+                }
+                int actionId = !simpleIds.isEmpty()
+                        ? simpleIds.get(rnd.nextInt(simpleIds.size()))
+                        : actions.get(rnd.nextInt(actions.size())).path("actionId").asInt();
+                actor.postJson("/rest/issues/{key}/transitions/{actionId}", Map.of(), issueKey, actionId);
+                transitionsAdded.incrementAndGet();
+            } catch (Exception ignored) {
+                break;
+            }
+        }
+
+        // 2. Comments (with ~30% threaded replies)
+        int numComments = heavy
+                ? cfg.heavyComments
+                : rnd.nextInt(cfg.minComments, Math.max(cfg.minComments + 1, cfg.maxComments + 1));
+        List<Long> commentIds = new ArrayList<>();
+        for (int c = 0; c < numComments; c++) {
+            LunaRestClient actor = actors.get(rnd.nextInt(actors.size()));
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("text", rnd.nextInt(100) < 20 ? text.markdown() : text.paragraphs(rnd.nextInt(1, 3)));
+            if (!commentIds.isEmpty() && rnd.nextInt(100) < 30) {
+                body.put("parentId", commentIds.get(rnd.nextInt(commentIds.size())));
+            }
+            try {
+                JsonNode created = actor.postJson("/rest/issues/{key}/comments", body, issueKey);
+                if (created != null && created.has("id")) {
+                    commentIds.add(created.path("id").asLong());
+                }
+                commentsAdded.incrementAndGet();
+            } catch (Exception ignored) {
+            }
+        }
+
+        // 3. Worklogs via batch endpoint across last 60 days and multiple authors
+        int numWorklogs = heavy
+                ? cfg.heavyWorklogs
+                : rnd.nextInt(cfg.minWorklogs, Math.max(cfg.minWorklogs + 1, cfg.maxWorklogs + 1));
+        int remaining = numWorklogs;
+        LocalDate today = LocalDate.now();
+        while (remaining > 0) {
+            int chunk = heavy ? Math.min(remaining, 5) : remaining;
+            LunaRestClient actor = actors.get(rnd.nextInt(actors.size()));
+            List<Map<String, Object>> items = new ArrayList<>(chunk);
+            for (int w = 0; w < chunk; w++) {
+                LocalDate day = today.minusDays(rnd.nextInt(0, 60));
+                int hour = rnd.nextInt(9, 17);
+                String start = day.format(DATE) + String.format(" %02d:00", hour);
+                String spent = switch (rnd.nextInt(5)) {
+                    case 0 -> "30m";
+                    case 1 -> "1h";
+                    case 2 -> "2h";
+                    case 3 -> "3h 30m";
+                    default -> "4h";
+                };
+                items.add(Map.of("startDate", start, "timeSpent", spent, "comment", text.sentence()));
+            }
+            try {
+                actor.postJson("/rest/issues/{key}/worklogs/batch", Map.of("items", items), issueKey);
+                worklogsAdded.addAndGet(chunk);
+            } catch (Exception ignored) {
+            }
+            remaining -= chunk;
+        }
+
+        // 4. Issue links
+        if (linkTypeId != null && linkTargets.size() > 2) {
+            int numLinks = heavy ? cfg.heavyLinks : (rnd.nextInt(100) < 40 ? cfg.linksPerActive : 0);
+            if (numLinks > 0) {
+                Set<String> targets = new LinkedHashSet<>();
+                for (int l = 0; l < numLinks * 2 && targets.size() < numLinks; l++) {
+                    String candidate = linkTargets.get(rnd.nextInt(linkTargets.size()));
+                    if (!candidate.equals(issueKey)) {
+                        targets.add(candidate);
+                    }
+                }
+                if (!targets.isEmpty()) {
+                    LunaRestClient actor = actors.get(rnd.nextInt(actors.size()));
+                    try {
+                        actor.postJson("/rest/issues/{key}/links",
+                                Map.of("issueLinkTypeId", linkTypeId, "targetIssueKeys", new ArrayList<>(targets)),
+                                issueKey);
+                        linksAdded.addAndGet(targets.size());
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
     }
 
     private void createAnchorIssues() {
@@ -870,6 +1178,16 @@ public class DataGenerator {
             issues.put("onServer", null);
         }
         summary.put("issues", issues);
+        Map<String, Object> activity = new LinkedHashMap<>();
+        activity.put("done", state.activityDone);
+        activity.put("heavyIssues", state.heavyIssueKeys.size());
+        activity.put("activeIssues", state.activeIssueKeys.size());
+        activity.put("sampleIssues", state.sampleIssueKeys.size());
+        activity.put("commentsCreated", state.commentsCreated);
+        activity.put("worklogsCreated", state.worklogsCreated);
+        activity.put("transitionsDone", state.transitionsDone);
+        activity.put("linksCreated", state.linksCreated);
+        summary.put("activity", activity);
         summary.put("stepSeconds", state.stepSeconds);
 
         List<Map<String, Object>> controls = new ArrayList<>();
@@ -886,6 +1204,11 @@ public class DataGenerator {
 
         try {
             json.writeValue(summaryPath.toFile(), summary);
+            Map<String, Object> keys = new LinkedHashMap<>();
+            keys.put("sampleIssueKeys", state.sampleIssueKeys);
+            keys.put("activeIssueKeys", state.activeIssueKeys);
+            keys.put("heavyIssueKeys", state.heavyIssueKeys);
+            jsonLine.writeValue(issueKeysPath.toFile(), keys);
         } catch (Exception e) {
             out.println("Не удалось записать сводку: " + e.getMessage());
         }
